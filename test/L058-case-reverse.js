@@ -13,6 +13,10 @@ test('lower and upper map every rune', () => {
   assert.equal(value('x := upper("héllo ß")'), 'HÉLLO ß');
   assert.equal(value('x := lower("İΣΣ")'), 'İσσ');
   assert.equal(value('x := upper("ﬀςµ")'), 'ﬀΣΜ');
+  // Greek ypogegrammeni letters: Go's simple uppercase exists even though the full
+  // mapping expands (ᾀ -> ἈΙ), so upper takes the one-rune form.
+  assert.equal(value('x := upper("ᾀᾳῃῳ")'), 'ᾈᾼῌῼ');
+  assert.equal(value('x := lower("ᾈᾼ")'), 'ᾀᾳ');
 });
 
 test('strings.reverse reverses code points', () => {
