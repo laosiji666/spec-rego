@@ -9,6 +9,7 @@
 // A ref whose next segment is an unbound variable at such a node (`data.pkg[x]`, `data[x]`) iterates the keys
 // of the node's document — every virtual child whose document is defined, and every base key no virtual
 // child stands over — binding the variable per key and walking on as the ground ref for that key would.
+// A ref that stops at a package node reads the same merged document, base keys merged in at every depth.
 // Ground segments keep the core's walk (and the partial-object leaf's key handling, chained through its Ref
 // wrapper); this leaf intercepts a data ref only to walk package nodes itself, delegating the rest of the
 // ref to the wrapped evaluator once the walk leaves package nodes, so rule-set lookup semantics stay with
@@ -27,10 +28,10 @@ import '../lang/partial-object.js';
 
 // A child's document. Object rule sets go through their registered evaluator (the partial-object leaf's,
 // which raises the key conflict), cached on the context as the core cache caches other kinds; package
-// children recurse into this leaf's extent, so no document on the way bypasses that evaluator.
+// children recurse into this leaf's merged document, so no document on the way bypasses that evaluator.
 function childDocument(child, ctx) {
   const rs = child.rules;
-  if (rs === null) return extent(child, ctx);
+  if (rs === null) return mergedDocument(child, undefined, ctx);
   if (rs.kind === 'object') {
     if (!ctx.cache.has(rs)) ctx.cache.set(rs, ruleOf('object').value(rs, ctx));
     return ctx.cache.get(rs);
@@ -38,25 +39,52 @@ function childDocument(child, ctx) {
   return nodeDocument(child, ctx);
 }
 
-/** The extent of a rule-tree node: an object of every child's document (DESIGN.md "Rules and documents"). */
-function extent(node, ctx) {
+/**
+ * The document of a rule-tree node with the base document `base` merged under it, at every depth: a
+ * package node's document is an object of every child's merged document (a child whose document is
+ * undefined contributes no key; a child package still contributes its own merged document, `{}` when
+ * nothing under it is defined), with every base key no defined virtual child stands over standing as
+ * itself. The merge recurses, so base keys merge into child packages and ref-head nodes too, not only
+ * at the node the ref stops at. A package node with no defined virtual child at all reads as the base
+ * document itself (an array or scalar base included); a non-object base under a package with defined
+ * children is shadowed by the virtual object, as OPA's merge prefers the virtual document at a
+ * non-object pair. A rule node's document is its rule set's value: base data at or under a rule's path
+ * is a compile-time conflict, so no merge arises there.
+ */
+function mergedDocument(node, base, ctx) {
   if (node.rules !== null) return childDocument(node, ctx);
   const pairs = [];
+  const seen = new Set();
   for (const child of node.children.values()) {
-    const v = childDocument(child, ctx);
-    if (v !== undefined) pairs.push([child.key, v]);
+    const baseChild = base !== undefined ? baseStep(base, child.key) : undefined;
+    const v = mergedDocument(child, baseChild, ctx);
+    if (v !== undefined) {
+      pairs.push([child.key, v]);
+      seen.add(keyOf(child.key));
+    }
+  }
+  if (pairs.length === 0) return base !== undefined ? base : objectOf(pairs);
+  if (isObject(base)) {
+    for (const [k, v] of base.entries()) {
+      if (!seen.has(keyOf(k))) pairs.push([k, v]);
+    }
   }
   return objectOf(pairs);
 }
 
+/** The extent of a rule-tree node: an object of every child's document (DESIGN.md "Rules and documents"). */
+function extent(node, ctx) {
+  return mergedDocument(node, undefined, ctx);
+}
+
 defineHook('extent', extent);
 
-// The keys of a base document value, as OPA enumerates them: array indices, object keys.
-function* baseKeys(base) {
-  if (isArray(base)) {
-    for (let i = 0; i < base.length; i += 1) yield num(i);
-  } else if (isObject(base)) {
-    for (const [k] of base.entries()) yield k;
+// The keys of a merged document, as OPA enumerates them: array indices, object keys, set members.
+function* documentKeys(doc) {
+  if (isArray(doc)) {
+    for (let i = 0; i < doc.length; i += 1) yield num(i);
+  } else if (isObject(doc)) {
+    for (const [k] of doc.entries()) yield k;
   }
 }
 
@@ -67,10 +95,17 @@ function isPackageNode(node) {
 }
 
 // Walk a data ref from `idx`, descending package nodes by ground segments ourselves so that an unbound
-// segment at any package node iterates its merged document. `prefix` holds the ground keys already walked;
-// once the walk reaches a node that is not a package node, the rest of the ref goes to the wrapped evaluator
-// as a ref over those constant keys, keeping rule-set lookup (and its conflicts) with the inner walk.
+// segment at any package node iterates its merged document, and a ref that stops at a package node reads
+// that merged document (the core's walk merges base data only at the node the ref stops at, so an extent
+// read above the deepest package would lose base keys merged into child packages). `prefix` holds the
+// ground keys already walked; once the walk reaches a node that is not a package node, the rest of the
+// ref goes to the wrapped evaluator as a ref over those constant keys, keeping rule-set lookup (and its
+// conflicts) with the inner walk.
 function* walkVirtual(inner, ref, prefix, idx, node, base, env) {
+  if (idx === ref.path.length && isPackageNode(node)) {
+    yield [mergedDocument(node, base, env.ctx), env];
+    return;
+  }
   if (!isPackageNode(node) || idx === ref.path.length) {
     const path = [...prefix.map(constant), ...ref.path.slice(idx)];
     yield* inner({ ...ref, path }, env);
@@ -78,22 +113,12 @@ function* walkVirtual(inner, ref, prefix, idx, node, base, env) {
   }
   const seg = ref.path[idx];
   if (seg.kind === 'Var' && !env.isBound(seg.name)) {
-    // The keys of the node's document: every virtual child whose document is defined, and every base key
-    // no virtual child stands over. Each key then walks on as a ground segment would, so a value read
-    // through the bound variable is the value the ground ref reads.
-    const keys = [];
-    const seen = new Set();
-    for (const child of node.children.values()) {
-      if (childDocument(child, env.ctx) === undefined) continue;
-      keys.push(child.key);
-      seen.add(keyOf(child.key));
-    }
-    if (base !== undefined) {
-      for (const k of baseKeys(base)) {
-        if (!seen.has(keyOf(k))) keys.push(k);
-      }
-    }
-    for (const k of keys) {
+    // Iterate the keys of the node's merged document, so iteration and the extent read agree key for
+    // key. Each key then walks on as a ground segment would, so a value read through the bound
+    // variable is the value the ground ref reads.
+    const doc = mergedDocument(node, base, env.ctx);
+    if (doc === undefined) return;
+    for (const k of documentKeys(doc)) {
       const child = node.children.get(writtenKey(k));
       const baseChild = base !== undefined ? baseStep(base, k) : undefined;
       yield* walkVirtual(inner, ref, [...prefix, k], idx + 1, child, baseChild, env.bind(seg.name, k));
