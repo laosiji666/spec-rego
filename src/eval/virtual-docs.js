@@ -18,13 +18,13 @@
 import { writtenKey } from '../compiler/modules.js';
 import { evaluate } from '../core/eval.js';
 import { num } from '../core/number.js';
-import { defineHook, ruleOf } from '../core/registry.js';
+import { defineHook, defineRefWrap, ruleOf } from '../core/registry.js';
 import { isArray, isObject, keyOf, objectOf } from '../core/value.js';
 import { baseStep } from './eval/lookup.js';
 import { nodeDocument } from './eval/rules.js';
-// The partial-object leaf registers the 'object' rule entry whose Ref wrapper this leaf chains onto;
-// importing it here loads it before this module's body runs (modules.js loads this file first).
-import '../lang/partial-object.js';
+// This leaf's Ref wrapper is registered with the core (defineRefWrap below), which applies it
+// outside the partial-object leaf's own wrapper whenever a Ref evaluator is read — so no load-order
+// import of that leaf is needed here, and this eval-layer module stays clear of the lang layer.
 
 // A child's document. Object rule sets go through their registered evaluator (the partial-object leaf's,
 // which raises the key conflict), cached on the context as the core cache caches other kinds; package
@@ -94,6 +94,19 @@ function isPackageNode(node) {
   return node !== undefined && node.rules === null && node.children.size > 0;
 }
 
+// The [key, env] steps one segment takes at a package node: an unbound variable iterates the keys
+// of the node's merged document (so iteration and the extent read agree key for key, and a value
+// read through the bound variable is the value the ground ref reads); any other segment evaluates
+// as the core evaluates it.
+function* segmentSteps(seg, node, base, env) {
+  if (seg.kind !== 'Var' || env.isBound(seg.name)) {
+    yield* evaluate(seg, env);
+    return;
+  }
+  const doc = mergedDocument(node, base, env.ctx);
+  if (doc !== undefined) for (const k of documentKeys(doc)) yield [k, env.bind(seg.name, k)];
+}
+
 // Walk a data ref from `idx`, descending package nodes by ground segments ourselves so that an unbound
 // segment at any package node iterates its merged document, and a ref that stops at a package node reads
 // that merged document (the core's walk merges base data only at the node the ref stops at, so an extent
@@ -112,23 +125,9 @@ function* walkVirtual(inner, ref, prefix, idx, node, base, env) {
     return;
   }
   const seg = ref.path[idx];
-  if (seg.kind === 'Var' && !env.isBound(seg.name)) {
-    // Iterate the keys of the node's merged document, so iteration and the extent read agree key for
-    // key. Each key then walks on as a ground segment would, so a value read through the bound
-    // variable is the value the ground ref reads.
-    const doc = mergedDocument(node, base, env.ctx);
-    if (doc === undefined) return;
-    for (const k of documentKeys(doc)) {
-      const child = node.children.get(writtenKey(k));
-      const baseChild = base !== undefined ? baseStep(base, k) : undefined;
-      yield* walkVirtual(inner, ref, [...prefix, k], idx + 1, child, baseChild, env.bind(seg.name, k));
-    }
-    return;
-  }
-  for (const [k, e] of evaluate(seg, env)) {
-    const child = node.children.get(writtenKey(k));
-    const baseChild = base !== undefined ? baseStep(base, k) : undefined;
-    yield* walkVirtual(inner, ref, [...prefix, k], idx + 1, child, baseChild, e);
+  for (const [k, e] of segmentSteps(seg, node, base, env)) {
+    const under = base === undefined ? undefined : baseStep(base, k);
+    yield* walkVirtual(inner, ref, [...prefix, k], idx + 1, node.children.get(writtenKey(k)), under, e);
   }
 }
 
@@ -148,8 +147,4 @@ function wrapRef(inner) {
   return wrapped;
 }
 
-const objectRule = ruleOf('object');
-if (objectRule !== undefined && typeof objectRule.wrapRef === 'function') {
-  const prevWrapRef = objectRule.wrapRef;
-  objectRule.wrapRef = (fn) => wrapRef(prevWrapRef(fn));
-}
+defineRefWrap(wrapRef);
