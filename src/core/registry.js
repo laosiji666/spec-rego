@@ -67,13 +67,23 @@ define('lexeme', '.', lexDot);
 export const defineNode = (kind, evaluate) => define('node', kind, evaluate);
 
 /** The evaluator of `kind`, or undefined. */
+const refWraps = [];
+
+/** Registers a Ref evaluator wrapper, applied outside the object rule's own wrapRef. */
+export function defineRefWrap(wrap) {
+  refWraps.push(wrap);
+}
+
 export const nodeOf = (kind) => {
   const fn = read('node', kind);
   if (kind === 'Ref' && fn !== undefined) {
+    let wrapped = fn;
     const obj = read('rule', 'object');
     if (obj !== null && typeof obj === 'object' && typeof obj.wrapRef === 'function') {
-      return obj.wrapRef(fn);
+      wrapped = obj.wrapRef(wrapped);
     }
+    for (const wrap of refWraps) wrapped = wrap(wrapped);
+    return wrapped;
   }
   return fn;
 };
